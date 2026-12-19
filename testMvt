@@ -88,10 +88,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Test sélectif de sorties moteurs MAVLink")
     parser.add_argument(
         "--outputs",
-        default="1,2,3,5",
+        default="1,2,3,4",
         help="Liste des sorties à tester, ex: '1,2,3,5' ou '1,2,3,6'",
     )
-    parser.add_argument("--throttle", type=float, default=30.0)
+    parser.add_argument("--throttle", type=float, default=20.0)
     parser.add_argument("--duration", type=float, default=0.7)
     parser.add_argument("--motor-count", type=int, default=4)
     parser.add_argument("--order", choices=("default", "board"), default="default")
