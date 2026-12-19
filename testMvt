@@ -1,60 +1,104 @@
+import argparse
 import time
 from pymavlink import mavutil
 from drone_controller import IndoorDroneController
 
 
-def wait_motor_ack(drone: IndoorDroneController, timeout_s: float = 2.0) -> str:
+def wait_motor_ack(drone: IndoorDroneController, timeout_s: float = 2.0) -> tuple[str, list[str]]:
     if drone.master is None:
-        return "no_master"
+        return "no_master", []
+
     deadline = time.monotonic() + timeout_s
-    seen = []
+    seen_acks: list[str] = []
+    texts: list[str] = []
+
     while time.monotonic() < deadline:
+        remaining = max(0.05, deadline - time.monotonic())
         msg = drone.master.recv_match(
-            type="COMMAND_ACK",
+            type=["COMMAND_ACK", "STATUSTEXT"],
             blocking=True,
-            timeout=min(0.25, max(0.05, deadline - time.monotonic())),
+            timeout=min(0.25, remaining),
         )
-        if msg and msg.command == mavutil.mavlink.MAV_CMD_DO_MOTOR_TEST:
-            seen.append(str(msg.result))
+        if not msg:
+            continue
+
+        msg_type = msg.get_type()
+        if msg_type == "STATUSTEXT":
+            txt = getattr(msg, "text", "").strip()
+            if txt:
+                texts.append(txt)
+        elif msg_type == "COMMAND_ACK" and msg.command == mavutil.mavlink.MAV_CMD_DO_MOTOR_TEST:
+            seen_acks.append(str(msg.result))
             if msg.result != mavutil.mavlink.MAV_RESULT_IN_PROGRESS:
-                return f"result={msg.result}"
-    return f"no_ack (seen={','.join(seen)})" if seen else "no_ack"
+                return f"result={msg.result}", texts
+
+    ack_str = f"no_ack (seen={','.join(seen_acks)})" if seen_acks else "no_ack"
+    return ack_str, texts
 
 
-def test_motor(
+def test_output(
     drone: IndoorDroneController,
-    motor_id: int,
+    output_id: int,
     throttle_pct: float = 30.0,
     duration_s: float = 0.7,
     motor_count: int = 4,
+    order_mode: str = "default",
 ) -> None:
     if drone.master is None:
         raise RuntimeError("Connexion MAVLink non initialisée.")
 
     throttle_type = getattr(mavutil.mavlink, "MOTOR_TEST_THROTTLE_PERCENT", 0)
-    order_type = getattr(mavutil.mavlink, "MOTOR_TEST_ORDER_DEFAULT", 0)
+    if order_mode == "board":
+        order_type = getattr(mavutil.mavlink, "MOTOR_TEST_ORDER_BOARD", 1)
+    else:
+        order_type = getattr(mavutil.mavlink, "MOTOR_TEST_ORDER_DEFAULT", 0)
 
-    print(f"[MOTEUR {motor_id}] {throttle_pct:.0f}% pendant {duration_s:.1f}s...")
+    print(f"[SORTIE {output_id}] {throttle_pct:.0f}% pendant {duration_s:.1f}s (order={order_mode})...")
     drone.master.mav.command_long_send(
         drone.master.target_system,
         drone.master.target_component,
         mavutil.mavlink.MAV_CMD_DO_MOTOR_TEST,
         0,
-        float(motor_id),        # param1 : index du moteur (à partir de 1)
-        float(throttle_type),   # param2 : type de commande (pourcentage)
-        float(throttle_pct),    # param3 : valeur de gaz (30 %)
-        float(duration_s),      # param4 : durée (s)
-        float(motor_count),     # param5 : nombre de moteurs
-        float(order_type),      # param6 : ordre de test
-        0.0,                    # param7 : réservé
+        float(output_id),      # param1 : index moteur / sortie (1-based)
+        float(throttle_type), # param2 : pourcentage
+        float(throttle_pct),  # param3 : gaz (%)
+        float(duration_s),    # param4 : durée (s)
+        float(motor_count),   # param5 : nombre de moteurs déclarés
+        float(order_type),    # param6 : ordre (default / board)
+        0.0,                  # param7 : réservé
     )
-    ack = wait_motor_ack(drone)
-    time.sleep(duration_s + 0.4)
+
+    ack, texts = wait_motor_ack(drone, timeout_s=duration_s + 1.5)
     snap = drone.get_snapshot()
-    print(f"  ACK={ack} | STATUSTEXT={snap['last_statustext'] or '-'}")
+    if snap.get("last_statustext") and snap["last_statustext"] not in texts:
+        texts.append(snap["last_statustext"])
+
+    info_txt = " | ".join(texts) if texts else "-"
+    print(f"  ACK={ack} | STATUSTEXT={info_txt}")
+
+
+def parse_outputs(raw: str) -> tuple[int, ...]:
+    items = [int(x.strip()) for x in raw.split(",") if x.strip()]
+    if not items:
+        raise ValueError("Aucune sortie spécifiée.")
+    return tuple(items)
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Test sélectif de sorties moteurs MAVLink")
+    parser.add_argument(
+        "--outputs",
+        default="1,2,3,5",
+        help="Liste des sorties à tester, ex: '1,2,3,5' ou '1,2,3,6'",
+    )
+    parser.add_argument("--throttle", type=float, default=30.0)
+    parser.add_argument("--duration", type=float, default=0.7)
+    parser.add_argument("--motor-count", type=int, default=4)
+    parser.add_argument("--order", choices=("default", "board"), default="default")
+    args = parser.parse_args()
+
+    outputs = parse_outputs(args.outputs)
+
     drone = IndoorDroneController()
     drone.connect()
     drone.request_legacy_streams(5)
@@ -65,8 +109,16 @@ def main() -> None:
             drone.disarm(force=False)
             time.sleep(0.5)
 
-        for motor_id in (1, 2, 3, 4):
-            test_motor(drone, motor_id=motor_id, throttle_pct=30.0, duration_s=0.7, motor_count=4)
+        for out_id in outputs:
+            test_output(
+                drone,
+                output_id=out_id,
+                throttle_pct=args.throttle,
+                duration_s=args.duration,
+                motor_count=args.motor_count,
+                order_mode=args.order,
+            )
+            time.sleep(0.3)
     except KeyboardInterrupt:
         drone.disarm(force=True)
     finally:
@@ -74,5 +126,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-
     main()
