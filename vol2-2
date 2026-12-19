@@ -3,201 +3,146 @@ from pymavlink import mavutil
 from drone_controller import IndoorDroneController
 
 
-def decode_statustext(msg) -> str:
-    raw = getattr(msg, "text", "")
-    text = raw.decode("utf-8", errors="ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
-    return text.rstrip("\x00").strip()
-
-
-def wait_motor_ack_and_status(drone: IndoorDroneController, timeout_s: float = 2.0) -> tuple[str, list[str]]:
+def wait_command_ack(
+    drone: IndoorDroneController,
+    command_id: int,
+    timeout_s: float,
+) -> str:
     master = drone.master
     if master is None:
-        return "no_master", []
+        return "no_master"
 
     deadline = time.monotonic() + timeout_s
-    seen_acks: list[str] = []
-    statuses: list[str] = []
-
     while time.monotonic() < deadline:
-        msg = master.recv_match(
-            type=["COMMAND_ACK", "STATUSTEXT"],
-            blocking=True,
-            timeout=min(0.25, max(0.05, deadline - time.monotonic())),
-        )
-        if not msg:
-            continue
-
-        mtype = msg.get_type()
-        if mtype == "STATUSTEXT":
-            txt = decode_statustext(msg)
-            if txt and txt not in statuses:
-                statuses.append(txt)
-        elif mtype == "COMMAND_ACK" and msg.command == mavutil.mavlink.MAV_CMD_DO_MOTOR_TEST:
-            seen_acks.append(str(msg.result))
-            if msg.result != mavutil.mavlink.MAV_RESULT_IN_PROGRESS:
-                return f"result={msg.result}", statuses
-
-    if seen_acks:
-        return f"no_final_ack (seen={','.join(seen_acks)})", statuses
-    return "no_ack", statuses
+        msg = master.recv_match(type="COMMAND_ACK", blocking=True, timeout=0.2)
+        if msg and msg.command == command_id:
+            return f"result={msg.result}"
+    return "no_ack"
 
 
-def stop_motor(drone: IndoorDroneController, motor_id: int, motor_count: int = 4) -> None:
+def set_mode_guided(drone: IndoorDroneController) -> None:
     master = drone.master
     if master is None:
-        return
-    throttle_type = getattr(mavutil.mavlink, "MOTOR_TEST_THROTTLE_PERCENT", 0)
-    order_type = getattr(mavutil.mavlink, "MOTOR_TEST_ORDER_DEFAULT", 0)
+        raise RuntimeError("Connexion MAVLink non initialisée.")
+
+    print("[MODE] Passage en mode GUIDED...")
+    master.set_mode("GUIDED")
+    time.sleep(1.0)
+
+
+def armer_drone(drone: IndoorDroneController, timeout_s: float) -> None:
+    master = drone.master
+    if master is None:
+        raise RuntimeError("Connexion MAVLink non initialisée.")
+
+    print("[ARMEMENT] Armement du drone...")
     master.mav.command_long_send(
         master.target_system,
         master.target_component,
-        mavutil.mavlink.MAV_CMD_DO_MOTOR_TEST,
+        mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
         0,
-        float(motor_id),
-        float(throttle_type),
-        0.0,
-        0.0,
-        float(motor_count),
-        float(order_type),
-        0.0,
+        1.0,  # 1 = Armer, 0 = Désarmer
+        0.0,  # 0 = Armement normal (21196 pour forcer)
+        0.0, 0.0, 0.0, 0.0, 0.0,
     )
+    ack = wait_command_ack(drone, mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, timeout_s=2.0)
+    print(f"  ACK armement = {ack}")
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if drone.get_snapshot().get("armed"):
+            print("[ARMEMENT] Drone armé.")
+            return
+        time.sleep(0.2)
+    raise RuntimeError("Échec de l'armement (vérifiez les pré-requis capteurs/sécurité).")
 
 
-def test_motor_10pct(
+def decoller_drone(
     drone: IndoorDroneController,
-    motor_id: int,
-    throttle_pct: float = 40.0,
-    duration_s: float = 4,
-    motor_count: int = 4,
+    altitude_m: float,
+    stabilisation_s: float,
 ) -> None:
     master = drone.master
     if master is None:
         raise RuntimeError("Connexion MAVLink non initialisée.")
 
-    throttle_type = getattr(mavutil.mavlink, "MOTOR_TEST_THROTTLE_PERCENT", 0)
-    order_type = getattr(mavutil.mavlink, "MOTOR_TEST_ORDER_DEFAULT", 0)
-
-    print(f"[MOTEUR {motor_id}] {throttle_pct:.0f}% pendant {duration_s:.1f}s...")
+    print(f"[DÉCOLLAGE] Montée à {altitude_m:.1f} m...")
     master.mav.command_long_send(
         master.target_system,
         master.target_component,
-        mavutil.mavlink.MAV_CMD_DO_MOTOR_TEST,
+        mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
         0,
-        float(motor_id),
-        float(throttle_type),
-        float(throttle_pct),
-        float(duration_s),
-        float(motor_count),
-        float(order_type),
-        0.0,
+        0.0,               # Pitch minimum
+        0.0, 0.0,          # Réservés
+        0.0,               # Yaw (0 = conserver l'orientation actuelle)
+        0.0,               # Latitude (0 = position actuelle)
+        0.0,               # Longitude (0 = position actuelle)
+        float(altitude_m), # Altitude cible en mètres
     )
+    ack = wait_command_ack(drone, mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, timeout_s=2.0)
+    print(f"  ACK décollage = {ack}")
 
-    ack, statuses = wait_motor_ack_and_status(drone, timeout_s=4)
-    #time.sleep(duration_s + 0.4)
-    #stop_motor(drone, motor_id=motor_id, motor_count=motor_count)
-    time.sleep(0.2)
-
-    snap = drone.get_snapshot()
-    snap_status = snap.get("last_statustext") or "-"
-    all_status = " | ".join(statuses) if statuses else snap_status
-    print(f"  ACK={ack} | STATUSTEXT={all_status}")
+    # Temps pour atteindre l'altitude et se stabiliser
+    time.sleep(stabilisation_s)
 
 
-def land_drone(
+def pivoter_lacet(
     drone: IndoorDroneController,
-    timeout_s: float = 15.0,
+    angle_deg: float,
+    vitesse_deg_s: float,
+    sens: int,
 ) -> None:
     master = drone.master
     if master is None:
         raise RuntimeError("Connexion MAVLink non initialisée.")
 
-    print("[ATTERRISSAGE] Envoi de la commande MAV_CMD_NAV_LAND...")
+    print(f"[LACET] Rotation de {angle_deg:.0f}° à {vitesse_deg_s:.0f}°/s...")
+    master.mav.command_long_send(
+        master.target_system,
+        master.target_component,
+        mavutil.mavlink.MAV_CMD_CONDITION_YAW,
+        0,
+        float(angle_deg),      # Angle cible en degrés (ex: 360.0)
+        float(vitesse_deg_s),  # Vitesse angulaire en degrés/seconde
+        float(sens),           # Direction : 1 = sens horaire, -1 = antihoraire
+        1.0,                   # 1 = angle relatif (depuis l'orientation actuelle), 0 = absolu
+        0.0, 0.0, 0.0,
+    )
+    ack = wait_command_ack(drone, mavutil.mavlink.MAV_CMD_CONDITION_YAW, timeout_s=2.0)
+    print(f"  ACK lacet = {ack}")
+
+    # Attendre la fin de la rotation + 1 seconde de marge
+    duree_rotation = (abs(angle_deg) / max(1.0, vitesse_deg_s)) + 1.0
+    time.sleep(duree_rotation)
+
+
+def atterrir_drone(
+    drone: IndoorDroneController,
+    timeout_s: float,
+) -> None:
+    master = drone.master
+    if master is None:
+        raise RuntimeError("Connexion MAVLink non initialisée.")
+
+    print("[ATTERRISSAGE] Descente en cours...")
     master.mav.command_long_send(
         master.target_system,
         master.target_component,
         mavutil.mavlink.MAV_CMD_NAV_LAND,
         0,
-        0.0,  # Abort alt (0 = défaut contrôleur)
-        0.0,  # Land mode (0 = atterrissage normal)
-        0.0,  # Réservé
-        0.0,  # Yaw (0 = conserver l'orientation actuelle)
-        0.0,  # Latitude (0 = position actuelle)
-        0.0,  # Longitude (0 = position actuelle)
-        0.0,  # Altitude cible (0 = sol)
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
     )
+    ack = wait_command_ack(drone, mavutil.mavlink.MAV_CMD_NAV_LAND, timeout_s=2.0)
+    print(f"  ACK atterrissage = {ack}")
 
-    # Attendre l'accusé de réception (ACK) de la commande d'atterrissage
-    ack_deadline = time.monotonic() + 2.0
-    ack_result = "no_ack"
-    while time.monotonic() < ack_deadline:
-        msg = master.recv_match(type="COMMAND_ACK", blocking=True, timeout=0.2)
-        if msg and msg.command == mavutil.mavlink.MAV_CMD_NAV_LAND:
-            ack_result = f"result={msg.result}"
-            break
-    print(f"  ACK atterrissage = {ack_result}")
-
-    # Attendre que le drone touche le sol et se désarme automatiquement
-    land_deadline = time.monotonic() + timeout_s
-    while time.monotonic() < land_deadline:
-        snap = drone.get_snapshot()
-        if not snap.get("armed"):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not drone.get_snapshot().get("armed"):
             print("[ATTERRISSAGE] Drone posé et désarmé.")
             return
         time.sleep(0.25)
-
     print("[ATTERRISSAGE] Temps dépassé : vérifiez l'état du drone.")
 
-
-def monteDrone(drone: IndoorDroneController,
-    motor_ids: tuple[int, ...] = (1, 3, 2,4),
-    throttle_pct: float = 20.0,
-    duration_s: float = 4.0,
-) -> None:
-    master = drone.master
-    if master is None:
-        raise RuntimeError("Connexion MAVLink non initialisée.")
-
-    throttle_type = getattr(mavutil.mavlink, "MOTOR_TEST_THROTTLE_PERCENT", 0)
-    order_type = getattr(mavutil.mavlink, "MOTOR_TEST_ORDER_DEFAULT", 0)
-
-    print(f"[MOTEURS {motor_ids}] {throttle_pct:.0f}% simultanément pendant {duration_s:.1f}s...")
-    start_time = time.monotonic()
-
-    # Envoie les commandes à la suite sans pause pour démarrer les moteurs ensemble
-    for motor_id in motor_ids:
-        master.mav.command_long_send(
-            master.target_system,
-            master.target_component,
-            mavutil.mavlink.MAV_CMD_DO_MOTOR_TEST,
-            0,
-            float(motor_id),
-            float(throttle_type),
-            float(throttle_pct),
-            float(duration_s),
-            1.0,  # 1 moteur ciblé par commande
-            float(order_type),
-            0.0,
-        )
-
-    # Récupère les accusés de réception (ACK) sans bloquer plus longtemps que le test
-    acks, statuses = wait_motor_acks_and_status(
-        drone,
-        expected_acks=len(motor_ids),
-        timeout_s=min(1.0, duration_s),
-    )
-
-    # Attend le temps restant + 0,4 s de marge avant de forcer l'arrêt
-    remaining = (duration_s + 0.4) - (time.monotonic() - start_time)
-    if remaining > 0:
-        time.sleep(remaining)
-
-    land_drone(drone, motor_ids=motor_ids)
-    time.sleep(0.5)
-
-    snap = drone.get_snapshot()
-    snap_status = snap.get("last_statustext") or "-"
-    all_status = " | ".join(statuses) if statuses else snap_status
-    print(f"  ACKS={', '.join(acks)} | STATUSTEXT={all_status}")
 
 def main() -> None:
     drone = IndoorDroneController()
@@ -205,22 +150,22 @@ def main() -> None:
     drone.request_legacy_streams(5)
 
     try:
-        snap = drone.get_snapshot()
-        if snap.get("armed"):
-            drone.disarm(force=False)
-            time.sleep(0.1)
+        # 1. Préparation et armement
+        set_mode_guided(drone)
+        armer_drone(drone, timeout_s=5.0)
 
-        motor_ids = (1, 3, 2, 4)
-        monteDrone(
-            drone,
-            motor_id=motor_ids,
-            throttle_pct=20.0,
-            duration_s=4.0,
-        )
+        # 2. Décollage à 1.5 mètre
+        decoller_drone(drone, altitude_m=1.5, stabilisation_s=5.0)
+
+        # 3. Rotation de 360° sur le lacet (sens horaire à 45°/s)
+        pivoter_lacet(drone, angle_deg=360.0, vitesse_deg_s=45.0, sens=1)
+
+        # 4. Atterrissage
+        atterrir_drone(drone, timeout_s=15.0)
+
     except KeyboardInterrupt:
-        for motor_id in (1, 2, 3, 4):
-            stop_motor(drone, motor_id=motor_id, motor_count=4)
-        drone.disarm(force=True)
+        print("\n[URGENCE] Interruption détectée : atterrissage immédiat !")
+        atterrir_drone(drone, timeout_s=15.0)
     finally:
         drone.close()
 
