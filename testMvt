@@ -1,0 +1,78 @@
+import time
+from pymavlink import mavutil
+from drone_controller import IndoorDroneController
+
+
+def wait_motor_ack(drone: IndoorDroneController, timeout_s: float = 2.0) -> str:
+    if drone.master is None:
+        return "no_master"
+    deadline = time.monotonic() + timeout_s
+    seen = []
+    while time.monotonic() < deadline:
+        msg = drone.master.recv_match(
+            type="COMMAND_ACK",
+            blocking=True,
+            timeout=min(0.25, max(0.05, deadline - time.monotonic())),
+        )
+        if msg and msg.command == mavutil.mavlink.MAV_CMD_DO_MOTOR_TEST:
+            seen.append(str(msg.result))
+            if msg.result != mavutil.mavlink.MAV_RESULT_IN_PROGRESS:
+                return f"result={msg.result}"
+    return f"no_ack (seen={','.join(seen)})" if seen else "no_ack"
+
+
+def test_motor(
+    drone: IndoorDroneController,
+    motor_id: int,
+    throttle_pct: float = 30.0,
+    duration_s: float = 0.7,
+    motor_count: int = 4,
+) -> None:
+    if drone.master is None:
+        raise RuntimeError("Connexion MAVLink non initialisée.")
+
+    throttle_type = getattr(mavutil.mavlink, "MOTOR_TEST_THROTTLE_PERCENT", 0)
+    order_type = getattr(mavutil.mavlink, "MOTOR_TEST_ORDER_DEFAULT", 0)
+
+    print(f"[MOTEUR {motor_id}] {throttle_pct:.0f}% pendant {duration_s:.1f}s...")
+    drone.master.mav.command_long_send(
+        drone.master.target_system,
+        drone.master.target_component,
+        mavutil.mavlink.MAV_CMD_DO_MOTOR_TEST,
+        0,
+        float(motor_id),        # param1 : index du moteur (à partir de 1)
+        float(throttle_type),   # param2 : type de commande (pourcentage)
+        float(throttle_pct),    # param3 : valeur de gaz (30 %)
+        float(duration_s),      # param4 : durée (s)
+        float(motor_count),     # param5 : nombre de moteurs
+        float(order_type),      # param6 : ordre de test
+        0.0,                    # param7 : réservé
+    )
+    ack = wait_motor_ack(drone)
+    time.sleep(duration_s + 0.4)
+    snap = drone.get_snapshot()
+    print(f"  ACK={ack} | STATUSTEXT={snap['last_statustext'] or '-'}")
+
+
+def main() -> None:
+    drone = IndoorDroneController()
+    drone.connect()
+    drone.request_legacy_streams(5)
+
+    try:
+        snap = drone.get_snapshot()
+        if snap["armed"]:
+            drone.disarm(force=False)
+            time.sleep(0.5)
+
+        for motor_id in (1, 2, 3, 4):
+            test_motor(drone, motor_id=motor_id, throttle_pct=30.0, duration_s=0.7, motor_count=4)
+    except KeyboardInterrupt:
+        drone.disarm(force=True)
+    finally:
+        drone.close()
+
+
+if __name__ == "__main__":
+
+    main()
