@@ -1,0 +1,55 @@
+python3 - <<'EOF'
+from pathlib import Path
+
+p = Path.home() / "drone_indoor" / "drone_controller.py"
+src = p.read_text(encoding="utf-8")
+
+env_block = (
+    "import os\n"
+    'os.environ.setdefault("MAVLINK20", "1")\n'
+    'os.environ.setdefault("MAVLINK_DIALECT", "ardupilotmega")\n'
+)
+if 'os.environ.setdefault("MAVLINK20"' not in src:
+    src = src.replace("import math\n", "import math\n" + env_block, 1)
+
+old_method = """    def request_legacy_streams(self, rate_hz: int = 10) -> None:
+        if self.master is None:
+            return
+        for stream_id in (
+            mavutil.mavlink.MAV_DATA_STREAM_EXT_STAT,
+            mavutil.mavlink.MAV_DATA_STREAM_EXTRA1,
+            mavutil.mavlink.MAV_DATA_STREAM_EXTRA2,
+            mavutil.mavlink.MAV_DATA_STREAM_EXTRA3,
+        ):
+            self.master.mav.request_data_stream_send(
+                self.master.target_system,
+                self.master.target_component,
+                stream_id,
+                rate_hz,
+                1,
+            )"""
+
+new_method = """    def request_legacy_streams(self, rate_hz: int = 10) -> None:
+        if self.master is None:
+            return
+        streams = (
+            getattr(mavutil.mavlink, "MAV_DATA_STREAM_EXT_STAT", 1),
+            getattr(mavutil.mavlink, "MAV_DATA_STREAM_EXTRA1", 10),
+            getattr(mavutil.mavlink, "MAV_DATA_STREAM_EXTRA2", 11),
+            getattr(mavutil.mavlink, "MAV_DATA_STREAM_EXTRA3", 12),
+        )
+        for stream_id in streams:
+            self.master.mav.request_data_stream_send(
+                self.master.target_system,
+                self.master.target_component,
+                stream_id,
+                rate_hz,
+                1,
+            )"""
+
+assert old_method in src, "Bloc request_legacy_streams introuvable"
+p.write_text(src.replace(old_method, new_method, 1), encoding="utf-8")
+print("drone_controller.py mis à jour.")
+EOF
+
+PYTHONPATH=~/drone_indoor python3 ~/drone_indoor/test1_telemetry.py
