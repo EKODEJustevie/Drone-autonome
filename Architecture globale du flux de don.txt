@@ -1,0 +1,510 @@
+Architecture globale du flux de donnéesAvant de configurer le système, voici comment circulent les données sur votre Raspberry Pi 5 (RPi 5) :Liaison matérielle : Pixhawk (SERIAL0 / USB) ↔ /dev/serial/by-id/... (115 200 bauds, MAVLink 2).Aiguillage réseau (mavlink-routerd) : lit le port USB en exclusivité et duplique les trames MAVLink en UDP vers deux destinations simultanées :Boucle locale Python : 127.0.0.1:14550 (votre script de contrôle autonome).Station sol Wi-Fi : 192.168.4.2:14550 (Mission Planner sur le PC Windows).Boucle capteur locale : HC-SR04 (GPIO 23/24) → Thread Python (lgpio) → message DISTANCE_SENSOR → mavlink-routerd → Pixhawk (EKF2).Partie 1 : Mise en place de la liaison USB et partage avec Mission Planner1.1 Identification permanente du Pixhawk et permissionsSous Linux, un périphérique USB peut changer de nom (/dev/ttyACM0 devenant /dev/ttyACM1 après une micro-coupure). Utilisez toujours son identifiant matériel fixe dans /dev/serial/by-id/.Branchez le Pixhawk en USB sur le RPi 5 et exécutez :Bashls -l /dev/serial/by-id/
+Vous obtiendrez un lien symbolique semblable à :/dev/serial/by-id/usb-3D_Robotics_PX4_FMU_v2.x_0-if00 (ou usb-ArduPilot_...). Notez ce chemin exact.Ajoutez ensuite votre utilisateur au groupe dialout pour accéder au port série sans sudo (puis redémarrez ou reconnectez-vous) :Bashsudo usermod -a -G dialout $USER
+1.2 Installation et configuration de mavlink-routermavlink-router (écrit en C++) est léger, très fiable et permet de partager un unique port USB entre plusieurs clients UDP.Installation depuis les sources sur Raspberry Pi OS 64-bit :Bashsudo apt update
+sudo apt install -y git meson ninja-build pkg-config gcc g++ systemd
+git clone https://github.com/mavlink-router/mavlink-router.git
+cd mavlink-router
+git submodule update --init --recursive
+meson setup build .
+ninja -C build
+sudo ninja -C build install
+Fichier de configuration :Créez le répertoire et le fichier /etc/mavlink-router/main.conf :Bashsudo mkdir -p /etc/mavlink-router
+sudo nano /etc/mavlink-router/main.conf
+Collez la configuration suivante (remplacez le chemin Device par celui trouvé à l'étape 1.1 et vérifiez l'IP de votre PC) :Ini, TOML[General]
+TcpServerPort = 0
+ReportStats = false
+MavlinkDialect = ardupilotmega
+
+# 1. Port USB du Pixhawk
+[UartEndpoint pixhawk]
+Device = /dev/serial/by-id/usb-3D_Robotics_PX4_FMU_v2.x_0-if00
+Baud = 115200
+
+# 2. Script Python local (le routeur envoie sur 14550, Python écoute sur 14550)
+[UdpEndpoint python_local]
+Mode = Normal
+Address = 127.0.0.1
+Port = 14550
+
+# 3. Mission Planner sur le PC Windows (connecté au Wi-Fi du RPi 5)
+[UdpEndpoint mission_planner]
+Mode = Normal
+Address = 192.168.4.2
+Port = 14550
+Note Mission Planner : Dans Mission Planner, choisissez UDP en haut à droite, cliquez sur Connect, et laissez le port par défaut 14550.Activation en service systemd (démarrage automatique au boot) :Bashsudo systemctl enable mavlink-router.service
+sudo systemctl start mavlink-router.service
+sudo systemctl status mavlink-router.service
+1.3 Vérification rapide avant d'écrire du PythonInstallez pymavlink et lgpio dans votre environnement Python :Bashsudo apt install -y python3-lgpio
+pip3 install pymavlink --break-system-packages
+Vérifiez immédiatement que les trames MAVLink circulent sur 127.0.0.1:14550 avec cette commande en une ligne :BashMAVLINK20=1 python3 -c "from pymavlink import mavutil; m = mavutil.mavlink_connection('udpin:127.0.0.1:14550'); print(m.wait_heartbeat())"
+Critère de réussite : Le terminal affiche un objet HEARTBEAT {type : 2, autopilot : 3, ...} en moins de 2 secondes.Partie 2 : Fonctions principales pour interagir avec le drone (pymavlink)Points critiques spécifiques à ArduCopter 3.6.xForcer MAVLink 2 : Définissez os.environ['MAVLINK20'] = '1' avant d'importer pymavlink, sinon la bibliothèque bascule par défaut en MAVLink 1.SET_ATTITUDE_TARGET et type_mask : En mode GUIDED_NOGPS (mode 20), ArduCopter 3.6.x accepte une consigne d'attitude (quaternion) + vitesse de lacet (yaw_rate) + poussée (thrust). Pour ignorer les vitesses de roulis et tangage (roll_rate, pitch_rate) mais utiliser yaw_rate, le masque binaire est 0b00000011 (3), ou 0b00000111 (7) si vous pilotez aussi le cap absolu via le quaternion. Ici, nous utilisons type_mask = 0b00000011 (bit 0 = ignore roll rate, bit 1 = ignore pitch rate ; bit 2 = 0 donc body_yaw_rate est actif).Règle du thrust en GUIDED_NOGPS : Le paramètre thrust (entre 0.0 et 1.0) ne commande pas directement les moteurs, mais une vitesse verticale relative autour du point neutre 0.5 :thrust > 0.5 : le drone monte.thrust == 0.5 : le drone maintient son altitude (environ).thrust < 0.5 : le drone descend.Watchdog GUID_TIMEOUT : En GUIDED_NOGPS, si le Pixhawk ne reçoit aucun message SET_ATTITUDE_TARGET pendant plus de 3 secondes (paramètre GUID_TIMEOUT), il interrompt la commande. Il faut envoyer la consigne en continu à 10–20 Hz.Failsafe batterie sur USB : Lorsque le Pixhawk est alimenté/connecté via USB, certains comportements de sécurité matériels sont inhibés ou modifiés. Une surveillance logicielle de la tension batterie dans votre script Python est indispensable.Classe Python modulaire (drone_controller.py)Cette classe intègre la communication multi-thread (détaillée en Partie 3) et toutes les fonctions de pilotage demandées.Pythonimport os
+os.environ['MAVLINK20'] = '1'  # Obligatoire avant d'importer pymavlink
+
+import time
+import math
+import threading
+from pymavlink import mavutil
+
+
+def euler_to_quaternion(roll_deg, pitch_deg, yaw_deg=0.0):
+    """Convertit des angles d'Euler (degrés) en quaternion [w, x, y, z]."""
+    r = math.radians(roll_deg) / 2.0
+    p = math.radians(pitch_deg) / 2.0
+    y = math.radians(yaw_deg) / 2.0
+
+    cr, sr = math.cos(r), math.sin(r)
+    cp, sp = math.cos(p), math.sin(p)
+    cy, sy = math.cos(y), math.sin(y)
+
+    w = cr * cp * cy + sr * sp * sy
+    x = sr * cp * cy - cr * sp * sy
+    y_q = cr * sp * cy + sr * cp * sy
+    z = cr * cp * sy - sr * sp * cy
+    return [w, x, y_q, z]
+
+
+class DroneController:
+    MODES = {
+        'ALT_HOLD': 2,
+        'LAND': 9,
+        'GUIDED_NOGPS': 20,
+    }
+
+    def __init__(self, connection_str='udpin:127.0.0.1:14550', min_voltage=10.8):
+        self.connection_str = connection_str
+        self.min_voltage = min_voltage  # Seuil critique (ex: 10.8V pour LiPo 3S, 14.4V pour 4S)
+        self.master = None
+        self.boot_time = time.time()
+
+        # État partagé protégé par verrou
+        self._lock = threading.Lock()
+        self._running = False
+        self._rx_thread = None
+        self._watchdog_thread = None
+
+        self.state = {
+            'armed': False,
+            'mode_id': -1,
+            'roll_deg': 0.0,
+            'pitch_deg': 0.0,
+            'yaw_deg': 0.0,
+            'rangefinder_m': 0.0,
+            'ekf_alt_m': 0.0,
+            'voltage_v': 0.0,
+            'current_a': 0.0,
+            'battery_pct': -1,
+            'last_statustext': '',
+            'last_heartbeat': 0.0,
+        }
+
+    # --- 1. CONNEXION ET HEARTBEAT ---
+    def connect(self):
+        print(f"[MAVLink] Connexion à {self.connection_str}...")
+        self.master = mavutil.mavlink_connection(self.connection_str)
+        self.wait_heartbeat()
+        self._running = True
+
+        # Démarrage du thread de lecture télémétrie
+        self._rx_thread = threading.Thread(target=self._telemetry_loop, daemon=True)
+        self._rx_thread.start()
+
+        # Démarrage du watchdog batterie
+        self._watchdog_thread = threading.Thread(target=self._battery_watchdog_loop, daemon=True)
+        self._watchdog_thread.start()
+
+        # Demande des flux (sécurité supplémentaire pour ArduCopter 3.6)
+        self.request_streams()
+
+    def wait_heartbeat(self, timeout=10.0):
+        hb = self.master.wait_heartbeat(timeout=timeout)
+        if hb is None:
+            raise TimeoutError("Aucun HEARTBEAT reçu du Pixhawk.")
+        print(f"[MAVLink] Pixhawk détecté (sysid={self.master.target_system}, compid={self.master.target_component})")
+        return hb
+
+    def request_streams(self):
+        """Force les fréquences de flux sur ArduCopter 3.6 (compatible MAVLink 1/2)."""
+        # Sur ArduCopter 3.6, request_data_stream_send est plus fiable que SET_MESSAGE_INTERVAL
+        streams = [
+            (mavutil.mavlink.MAV_DATA_STREAM_EXTENDED_STATUS, 2),  # SYS_STATUS, BATTERY
+            (mavutil.mavlink.MAV_DATA_STREAM_EXTRA1, 10),          # ATTITUDE
+            (mavutil.mavlink.MAV_DATA_STREAM_EXTRA2, 5),           # VFR_HUD
+            (mavutil.mavlink.MAV_DATA_STREAM_EXTRA3, 10),          # RANGEFINDER
+        ]
+        for stream_id, rate_hz in streams:
+            self.master.mav.request_data_stream_send(
+                self.master.target_system,
+                self.master.target_component,
+                stream_id,
+                rate_hz,
+                1  # 1 = start, 0 = stop
+            )
+
+    def get_state(self):
+        """Retourne une copie thread-safe de l'état courant."""
+        with self._lock:
+            return dict(self.state)
+
+    # --- 2. CHANGEMENT DE MODE ---
+    def set_mode(self, mode_name, timeout=5.0):
+        if mode_name not in self.MODES:
+            raise ValueError(f"Mode inconnu : {mode_name}")
+        target_id = self.MODES[mode_name]
+
+        self.master.mav.set_mode_send(
+            self.master.target_system,
+            mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+            target_id
+        )
+
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if self.get_state()['mode_id'] == target_id:
+                print(f"[MODE] Passage confirmé en {mode_name} ({target_id})")
+                return True
+            time.sleep(0.1)
+        print(f"[ERREUR] Échec du passage en {mode_name}")
+        return False
+
+    # --- 3. ARMEMENT / DÉSARMEMENT ---
+    def arm(self, timeout=6.0):
+        print("[ARM] Demande d'armement...")
+        self.master.mav.command_long_send(
+            self.master.target_system,
+            self.master.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            0,
+            1,  # 1 = armer
+            0, 0, 0, 0, 0, 0
+        )
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            st = self.get_state()
+            if st['armed']:
+                print("[ARM] Drone ARMÉ.")
+                return True
+            time.sleep(0.1)
+
+        st = self.get_state()
+        print(f"[ERREUR ARM] Refusé. Dernier STATUSTEXT : {st['last_statustext']}")
+        return False
+
+    def disarm(self, force=False, timeout=5.0):
+        print(f"[DISARM] Demande de désarmement (force={force})...")
+        self.master.mav.command_long_send(
+            self.master.target_system,
+            self.master.target_component,
+            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+            0,
+            0,                     # 0 = désarmer
+            21196 if force else 0, # 21196 = désarmement forcé d'urgence en vol
+            0, 0, 0, 0, 0, 0
+        )
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if not self.get_state()['armed']:
+                print("[DISARM] Drone DÉSARMÉ.")
+                return True
+            time.sleep(0.1)
+        return False
+
+    # --- 4. COMMANDE D'ATTITUDE EN GUIDED_NOGPS ---
+    def send_attitude_target(self, roll_deg=0.0, pitch_deg=0.0, yaw_rate_deg_s=0.0, thrust=0.5):
+        """
+        Envoie SET_ATTITUDE_TARGET. Doit être appelé à 10-20 Hz.
+        pitch_deg < 0 : penche vers l'avant (avance).
+        roll_deg > 0  : penche vers la droite.
+        thrust : 0.5 = stationnaire, >0.5 = monte, <0.5 = descend.
+        """
+        thrust = max(0.0, min(1.0, thrust))
+        q = euler_to_quaternion(roll_deg, pitch_deg, 0.0)
+        yaw_rate_rad = math.radians(yaw_rate_deg_s)
+
+        # type_mask : bit 0 (roll_rate) = 1, bit 1 (pitch_rate) = 1 -> ignorés
+        # bit 2 (yaw_rate) = 0 -> actif, bit 6 (throttle) = 0 -> actif, bit 7 (attitude) = 0 -> actif
+        type_mask = 0b00000011
+
+        self.master.mav.set_attitude_target_send(
+            int((time.time() - self.boot_time) * 1000),
+            self.master.target_system,
+            self.master.target_component,
+            type_mask,
+            q,
+            0.0,           # body_roll_rate (ignoré)
+            0.0,           # body_pitch_rate (ignoré)
+            yaw_rate_rad,  # body_yaw_rate (actif)
+            thrust
+        )
+
+    # --- 5. DÉCOLLAGE ET MAINTIEN D'ALTITUDE (0,5 m - 1,0 m) ---
+    def _get_best_altitude(self):
+        """Utilise le rangefinder s'il est valide, sinon l'altitude EKF2."""
+        st = self.get_state()
+        if 0.05 < st['rangefinder_m'] < 2.5:
+            return st['rangefinder_m']
+        return st['ekf_alt_m']
+
+    def takeoff_to_altitude(self, target_m=0.75, timeout=10.0):
+        print(f"[TAKEOFF] Décollage vers {target_m:.2f} m...")
+        t0 = time.time()
+        kp = 0.45  # Gain proportionnel doux
+
+        while time.time() - t0 < timeout:
+            alt = self._get_best_altitude()
+            err = target_m - alt
+
+            if abs(err) < 0.06:  # Marge de ±6 cm atteinte
+                print(f"[TAKEOFF] Altitude cible atteinte : {alt:.2f} m")
+                self.send_attitude_target(0.0, 0.0, 0.0, 0.5)
+                return True
+
+            # Poussée bornée entre 0.52 et 0.68 pour un décollage contrôlé
+            thrust = 0.5 + max(-0.15, min(0.18, kp * err))
+            self.send_attitude_target(0.0, 0.0, 0.0, thrust)
+            time.sleep(0.05)  # 20 Hz
+
+        print("[TAKEOFF] Timeout atteint, maintien de l'altitude courante.")
+        return False
+
+    def hold_altitude(self, target_m=0.75, duration_s=3.0, pitch_deg=0.0, roll_deg=0.0):
+        """
+        Maintient l'altitude strictement dans le couloir [0.5 m ; 1.0 m]
+        tout en permettant d'appliquer un angle de pitch/roll pour avancer.
+        """
+        t0 = time.time()
+        kp = 0.40
+
+        while time.time() - t0 < duration_s:
+            alt = self._get_best_altitude()
+
+            # Garde-fou strict de compétition [0.5 m - 1.0 m]
+            if alt > 0.95:
+                thrust = 0.42  # Descente douce prioritaire
+            elif alt < 0.55:
+                thrust = 0.58  # Remontée douce prioritaire
+            else:
+                err = target_m - alt
+                thrust = 0.5 + max(-0.12, min(0.12, kp * err))
+
+            self.send_attitude_target(roll_deg, pitch_deg, 0.0, thrust)
+            time.sleep(0.05)  # 20 Hz
+
+    # --- 6. ATTERRISSAGE D'URGENCE ET WATCHDOG BATTERIE ---
+    def emergency_land(self):
+        print("[URGENCE] Déclenchement du mode LAND !")
+        self.set_mode('LAND')
+
+    def _battery_watchdog_loop(self):
+        """Surveille la tension batterie en continu (compense l'inhibition USB)."""
+        low_count = 0
+        while self._running:
+            st = self.get_state()
+            # On vérifie uniquement si une vraie batterie est détectée (> 5V)
+            if st['armed'] and 5.0 < st['voltage_v'] < self.min_voltage:
+                low_count += 1
+                if low_count >= 5:  # 5 mesures consécutives (2,5 s) pour éviter les faux positifs
+                    print(f"[WATCHDOG] Batterie critique ({st['voltage_v']:.2f}V < {self.min_voltage}V) !")
+                    self.emergency_land()
+                    low_count = 0
+            else:
+                low_count = 0
+            time.sleep(0.5)
+
+    # --- THREAD DE RÉCEPTION TÉLÉMÉTRIE (voir Partie 3) ---
+    def _telemetry_loop(self):
+        while self._running:
+            msg = self.master.recv_match(blocking=True, timeout=0.5)
+            if msg is None:
+                continue
+            mtype = msg.get_type()
+
+            with self._lock:
+                if mtype == 'HEARTBEAT' and msg.type != mavutil.mavlink.MAV_TYPE_GCS:
+                    self.state['mode_id'] = msg.custom_mode
+                    self.state['armed'] = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                    self.state['last_heartbeat'] = time.time()
+
+                elif mtype == 'ATTITUDE':
+                    self.state['roll_deg'] = math.degrees(msg.roll)
+                    self.state['pitch_deg'] = math.degrees(msg.pitch)
+                    self.state['yaw_deg'] = math.degrees(msg.yaw)
+
+                elif mtype == 'RANGEFINDER':
+                    self.state['rangefinder_m'] = msg.distance
+
+                elif mtype == 'VFR_HUD':
+                    self.state['ekf_alt_m'] = msg.alt
+
+                elif mtype == 'SYS_STATUS':
+                    self.state['voltage_v'] = msg.voltage_battery / 1000.0
+                    self.state['current_a'] = msg.current_battery / 100.0
+                    self.state['battery_pct'] = msg.battery_remaining
+
+                elif mtype == 'STATUSTEXT':
+                    self.state['last_statustext'] = msg.text
+                    print(f"[PIXHAWK] {msg.text}")
+
+    def close(self):
+        self._running = False
+Partie 3 : Réception et envoi des données capteurs3.1 Réception des données du Pixhawk (architecture multi-thread)Si votre boucle de commande (20 Hz) appelait directement recv_match(), elle risquerait d'être bloquée ou de accumuler du retard dans le tampon UDP (latence croissante).L'architecture intégrée dans DroneController ci-dessus résout ce problème :Un thread dédié (_telemetry_loop) vide en permanence la file UDP avec recv_match(blocking=True, timeout=0.5).Un verrou (threading.Lock) protège le dictionnaire self.state pour éviter qu'un thread ne lise des données à moitié mises à jour pendant que l'autre écrit.Messages décodés :HEARTBEAT : filtre msg.type != MAV_TYPE_GCS (très important pour ne pas lire le heartbeat de Mission Planner !), extrait custom_mode et le bit d'armement.ATTITUDE : angles convertis de radians en degrés (roll, pitch, yaw).RANGEFINDER : distance au sol validée par ArduPilot (en mètres).VFR_HUD : altitude fusionnée par l'EKF2 (alt, en mètres).SYS_STATUS : voltage_battery (mV → V), current_battery (cA → A), battery_remaining (%).STATUSTEXT : messages texte du Pixhawk (dont les refus PreArm:).Forcer la fréquence : Sur ArduCopter 3.6.x, request_data_stream_send (utilisé dans request_streams()) est la méthode la plus compatible. Sur les firmwares plus récents (4.x), on privilégie MAV_CMD_SET_MESSAGE_INTERVAL.3.2 Envoi du HC-SR04 (RPi 5) vers le Pixhawk (hcsr04_bridge.py)Le HC-SR04 est sensible aux vibrations acoustiques des hélices et peut bloquer un script si l'écho ne revient jamais. Le module ci-dessous utilise lgpio (natif sur la puce RP1 du RPi 5), un timeout matériel/logiciel de 25 ms, un rejet hors plage (10–250 cm) et un filtre médian sur 5 mesures.Signification des arguments de DISTANCE_SENSORtime_boot_ms : temps écoulé depuis le démarrage du script (ms).min_distance / max_distance : plage valide du capteur en centimètres (10 et 250).current_distance : mesure filtrée en centimètres (entier).type : MAV_DISTANCE_SENSOR_ULTRASOUND (1).id : identifiant du capteur (0).orientation : 25 (MAV_SENSOR_ROTATION_PITCH_270 = pointé vers le bas, doit correspondre à RNGFND_ORIENT = 25).covariance : incertitude de la mesure en cm² (0 ou 255 si inconnue ; mettre 0 pour que l'EKF2 l'accepte sans pénalité).Pythonimport time
+import threading
+import statistics
+from collections import deque
+import lgpio
+from pymavlink import mavutil
+
+
+class HCSR04Bridge:
+    def __init__(self, master, trig_pin=23, echo_pin=24, rate_hz=15):
+        self.master = master
+        self.trig = trig_pin
+        self.echo = echo_pin
+        self.period = 1.0 / rate_hz
+        self.boot_time = time.time()
+
+        self._running = False
+        self._thread = None
+        self._window = deque(maxlen=5)  # Filtre médian glissant sur 5 mesures
+        self.last_distance_cm = 0
+
+        # Ouverture du contrôleur GPIO du RPi 5 (chip 4 ou 0 selon la révision du noyau)
+        try:
+            self.h = lgpio.gpiochip_open(4)
+        except Exception:
+            self.h = lgpio.gpiochip_open(0)
+
+        lgpio.gpio_claim_output(self.h, self.trig, 0)
+        lgpio.gpio_claim_input(self.h, self.echo)
+
+    def _measure_cm(self):
+        """Effectue une mesure brute en cm avec timeout anti-blocage (25 ms)."""
+        # Impulsion TRIG de 10 µs
+        lgpio.gpio_write(self.h, self.trig, 1)
+        time.sleep(0.00001)
+        lgpio.gpio_write(self.h, self.trig, 0)
+
+        timeout_s = 0.025  # ~4,2 m max
+
+        # Attente front montant ECHO
+        t_limit = time.perf_counter() + timeout_s
+        while lgpio.gpio_read(self.h, self.echo) == 0:
+            if time.perf_counter() > t_limit:
+                return None
+        t_start = time.perf_counter()
+
+        # Attente front descendant ECHO
+        t_limit = t_start + timeout_s
+        while lgpio.gpio_read(self.h, self.echo) == 1:
+            if time.perf_counter() > t_limit:
+                return None
+        t_end = time.perf_counter()
+
+        dist_cm = ((t_end - t_start) * 34300.0) / 2.0
+        if 10.0 <= dist_cm <= 250.0:
+            return dist_cm
+        return None
+
+    def _loop(self):
+        while self._running:
+            t0 = time.perf_counter()
+            raw_cm = self._measure_cm()
+
+            if raw_cm is not None:
+                self._window.append(raw_cm)
+                if len(self._window) >= 3:
+                    filtered_cm = int(round(statistics.median(self._window)))
+                    self.last_distance_cm = filtered_cm
+
+                    # Envoi MAVLink DISTANCE_SENSOR vers le Pixhawk
+                    self.master.mav.distance_sensor_send(
+                        int((time.time() - self.boot_time) * 1000),  # time_boot_ms
+                        10,                                          # min_distance (cm)
+                        250,                                         # max_distance (cm)
+                        filtered_cm,                                 # current_distance (cm)
+                        mavutil.mavlink.MAV_DISTANCE_SENSOR_ULTRASOUND,  # type (1)
+                        0,                                           # id
+                        25,                                          # orientation (25 = vers le bas)
+                        0                                            # covariance
+                    )
+
+            elapsed = time.perf_counter() - t0
+            if elapsed < self.period:
+                time.sleep(self.period - elapsed)
+
+    def start(self):
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        print(f"[HC-SR04] Pont démarré sur TRIG=GPIO{self.trig}, ECHO=GPIO{self.echo}")
+
+    def stop(self):
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=1.0)
+        lgpio.gpiochip_close(self.h)
+Partie 4 : Protocole de tests progressifs sur banc (SANS HÉLICES)Sécurité impérative : Démontez les 4 hélices avant d'exécuter ces scripts. Placez les deux modules (drone_controller.py et hcsr04_bridge.py) dans le même dossier que les scripts de test.Test 1 : Lecture seule de la télémétrie (test1_telemetry.py)Vérifie la liaison USB → mavlink-router → Python + Mission Planner.Pythonimport time
+from drone_controller import DroneController
+
+drone = DroneController()
+drone.connect()
+
+print("Inclinez le drone à la main pendant 15 secondes (Ctrl+C pour arrêter)...")
+try:
+    for _ in range(30):
+        st = drone.get_state()
+        print(
+            f"Mode:{st['mode_id']:2d} | Armé:{str(st['armed']):5s} | "
+            f"Roll:{st['roll_deg']:+6.1f}° | Pitch:{st['pitch_deg']:+6.1f}° | "
+            f"Batt:{st['voltage_v']:5.2f}V"
+        )
+        time.sleep(0.5)
+finally:
+    drone.close()
+Critère de réussite : Dans le terminal, Roll et Pitch varient de façon cohérente quand vous inclinez le F450, et Batt affiche la tension réelle de la LiPo. En parallèle, l'horizon artificiel de Mission Planner bouge en temps réel.Test 2 : Envoi du HC-SR04 vers le Pixhawk (test2_hcsr04.py)Vérifie que le Pixhawk reçoit bien le message DISTANCE_SENSOR et le renvoie dans RANGEFINDER.Pythonimport time
+from drone_controller import DroneController
+from hcsr04_bridge import HCSR04Bridge
+
+drone = DroneController()
+drone.connect()
+
+sonar = HCSR04Bridge(drone.master, trig_pin=23, echo_pin=24, rate_hz=15)
+sonar.start()
+
+print("Placez un carton plat sous le HC-SR04 entre 20 cm et 100 cm...")
+try:
+    for _ in range(40):
+        st = drone.get_state()
+        print(f"HC-SR04 local: {sonar.last_distance_cm:3d} cm | Pixhawk RANGEFINDER: {st['rangefinder_m']:.2f} m | EKF Alt: {st['ekf_alt_m']:.2f} m")
+        time.sleep(0.5)
+finally:
+    sonar.stop()
+    drone.close()
+Critère de réussite : Dans le terminal, Pixhawk RANGEFINDER suit exactement HC-SR04 local (ex. 0.50 m pour 50 cm). Dans Mission Planner, ouvrez l'onglet Data > Status : la valeur sonarrange doit se mettre à jour en direct.Test 3 : Consignes GUIDED_NOGPS et LAND d'urgence (test3_guided_bench.py)Valide le changement de mode, l'envoi continu de SET_ATTITUDE_TARGET et le déclenchement de LAND. (L'armement est commenté par défaut : décommentez-le uniquement une fois sûr que les moteurs sont libres et sans hélices).Pythonimport time
+from drone_controller import DroneController
+
+drone = DroneController()
+drone.connect()
+
+try:
+    # 1. Passage en GUIDED_NOGPS
+    assert drone.set_mode('GUIDED_NOGPS'), "Impossible de passer en GUIDED_NOGPS"
+
+    # Décommentez pour tester l'armement au banc (SANS HÉLICES) :
+    # assert drone.arm(), "Armement refusé (vérifiez STATUSTEXT)"
+
+    # 2. Envoi de consignes d'attitude pendant 3 s à 20 Hz (penche légèrement en avant, thrust neutre)
+    print("[TEST] Envoi de SET_ATTITUDE_TARGET (pitch=-5°, thrust=0.5) pendant 3 s...")
+    t0 = time.time()
+    while time.time() - t0 < 3.0:
+        drone.send_attitude_target(roll_deg=0.0, pitch_deg=-5.0, yaw_rate_deg_s=0.0, thrust=0.5)
+        time.sleep(0.05)
+
+    # 3. Déclenchement de l'atterrissage d'urgence
+    drone.emergency_land()
+    time.sleep(1.0)
+    print(f"[TEST] Mode final vérifié : {drone.get_state()['mode_id']} (9 = LAND)")
+
+finally:
+    # drone.disarm(force=True)
+    drone.close()
+Critère de réussite :Le terminal confirme Passage confirmé en GUIDED_NOGPS (20) et Mission Planner affiche Guided_NoGPS sur le HUD.Aucun message d'erreur STATUSTEXT n'apparaît pendant les 3 secondes d'envoi (si armé sans hélices, les moteurs arrière accélèrent légèrement pour incliner le drone vers l'avant).À la fin du test, le mode bascule immédiatement sur LAND (9) dans le terminal et sur Mission Planner.
